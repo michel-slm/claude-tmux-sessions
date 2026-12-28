@@ -258,16 +258,23 @@ resume() {
     done
 }
 
-# the directory a project's transcripts were recorded in, from the
-# first "cwd" field in them
+# the directory a project's sessions started in: the first "cwd" in its
+# transcripts whose folder name matches the project's, since a session
+# that changed directory records the new one too; failing that, the
+# first "cwd" at all
 project_cwd() {
-    local f
-    for f in "$1"/*.jsonl; do
-        [ -e "$f" ] || continue
-        grep -m1 -o '"cwd":"[^"]*"' "$f" | sed 's/^"cwd":"//; s/"$//' &&
+    local key cwd first=
+    key=$(basename "$1")
+    while read -r cwd; do
+        [ -n "$first" ] || first=$cwd
+        if [ "$(project_key "$cwd")" = "$key" ]; then
+            echo "$cwd"
             return 0
-    done
-    return 1
+        fi
+    done < <(cat "$1"/*.jsonl 2>/dev/null | grep -o '"cwd":"[^"]*"' |
+        sed 's/^"cwd":"//; s/"$//' | awk '!seen[$0]++')
+    [ -n "$first" ] || return 1
+    echo "$first"
 }
 
 # the project folders (names under ~/.claude/projects) that backup
