@@ -57,7 +57,7 @@ tmux window is named after its session:
 | `list` | show the saved snapshot |
 | `rename` | name the tmux windows after the sessions in them |
 | `resume [-n]` | start each saved session that isn't running, with `claude --resume`, in a new window, in the saved order |
-| `backup <dir>` | write the snapshots, transcripts and memory to one file in `<dir>`, encrypted with a passphrase |
+| `backup <dir>` | write the snapshots, transcripts, memory and plans to one file in `<dir>`, encrypted with a passphrase |
 | `restore <file>` | put a backup's files in place and list the directories missing on this machine |
 | `move [-n] <old dir> <new dir>` | after moving a directory, move its sessions' transcripts and memory along |
 
@@ -81,17 +81,22 @@ claude-tmux-sessions resume
 ```
 
 The backup holds `~/.claude/projects` (every session's transcripts
-and memory) and the snapshots. `restore` keeps a local file that is
-newer than the backup's, and exits 3 if a saved session's directory
-doesn't exist yet: clone or create it, then resume. Paths are kept
-as they are, so both machines need the same home directory.
+and memory), the sessions' plans in `~/.claude/plans`, and the
+snapshots. A plan goes with its session, found by the session id its
+name starts with or by its path in the session's transcript; one no
+session can be found for is left out and reported. `restore` keeps a
+local file that is newer than the backup's, and exits 3 if a saved
+session's directory doesn't exist yet: clone or create it, then
+resume. Paths are kept as they are, so both machines need the same
+home directory.
 
 To keep some sessions out of backups (work under embargo, a client's
 code), list their directories in `CLAUDE_BACKUP_EXCLUDE`, separated
 by `:`. Sessions started in those directories or under them are left
-out, and so is any directory whose name begins with one of them
-followed by `-` (`~/src/private-old` for `~/src/private`), since
-Claude Code's folder names don't tell `/` and `-` apart.
+out, with their plans, and so is any directory whose name begins
+with one of them followed by `-` (`~/src/private-old` for
+`~/src/private`), since Claude Code's folder names don't tell `/` and
+`-` apart.
 
 To test a backup without touching your own files, restore it into a
 throwaway home and compare:

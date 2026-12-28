@@ -13,9 +13,9 @@
 #                                      sessions running in them
 #   claude-tmux-sessions sync          save, then rename (for a Stop hook)
 #   claude-tmux-sessions list          show the saved snapshot
-#   claude-tmux-sessions backup <dir>  save, then write the snapshots and
-#                                      transcripts, encrypted with a
-#                                      passphrase, to a file in <dir>
+#   claude-tmux-sessions backup <dir>  save, then write the snapshots,
+#                                      transcripts and plans, encrypted,
+#                                      to a file in <dir>
 #   claude-tmux-sessions restore <file>
 #                                      put a backup's transcripts and
 #                                      snapshots in place, and list the
@@ -45,12 +45,14 @@
 #
 # `backup` moves sessions to another machine, e.g. through a synced
 # folder: it writes claude-backup-<host>-<time>.tar.zst.gpg with every
-# container's snapshot and ~/.claude/projects (transcripts and memory),
-# encrypted with `gpg --symmetric` (gpg asks for the passphrase). The
-# transcripts and memory of sessions in a CLAUDE_BACKUP_EXCLUDE
-# directory, or under one, are left out. `restore`
-# decrypts one, copies in each file that is missing here or older (a
-# newer local transcript is kept), and lists the session and
+# container's snapshot, ~/.claude/projects (transcripts and memory) and
+# the sessions' plans in ~/.claude/plans, encrypted with `gpg
+# --symmetric` (gpg asks for the passphrase). The transcripts, memory
+# and plans of sessions in a CLAUDE_BACKUP_EXCLUDE directory, or under
+# one, are left out, and so is a plan no session can be found for (by
+# the session id its name starts with, or its path in a transcript).
+# `restore` decrypts one, copies in each file that is missing here or
+# older (a newer local transcript is kept), and lists the session and
 # transcript directories that don't exist on this machine; it exits 3
 # if any session directory is missing. Paths are kept as they were, so
 # the machines need the same home directory and container names.
@@ -313,8 +315,47 @@ backup_manifest() {
     done
 }
 
+# the plan files and folders under ~/.claude/plans (paths relative to
+# home) that backup takes: those of a session it takes, matched by the
+# session id the name starts with, or else by the path appearing in the
+# session's transcript. One that belongs to a session in the array skip,
+# or to no session found, stays out, and is reported
+backup_plans() {
+    local e name sid f in out files
+    for e in "$HOME"/.claude/plans/*; do
+        [ -e "$e" ] || continue
+        name=$(basename "$e")
+        in=0 out=0
+        sid=$(grep -oE '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' \
+            <<<"$name" || true)
+        if [ -n "$sid" ]; then
+            set -- "$HOME"/.claude/projects/*/"$sid".jsonl
+        else
+            mapfile -t files < <(grep -lF -- "/.claude/plans/$name" \
+                "$HOME"/.claude/projects/*/*.jsonl 2>/dev/null || true)
+            set -- ${files[@]+"${files[@]}"}
+        fi
+        for f in "$@"; do
+            [ -e "$f" ] || continue
+            if printf '%s\n' ${skip[@]+"${skip[@]}"} |
+                grep -qxF -- "$(basename "$(dirname "$f")")"; then
+                out=1
+            else
+                in=1
+            fi
+        done
+        if [ "$out" = 1 ]; then
+            echo "leaving out plan $name" >&2
+        elif [ "$in" = 1 ]; then
+            echo ".claude/plans/$name"
+        else
+            echo "leaving out plan $name: no session found for it" >&2
+        fi
+    done
+}
+
 backup() {
-    local dest=${1:-} p skip excludes=()
+    local dest=${1:-} p skip excludes=() plans
     [ -n "$dest" ] || { echo "usage: $0 backup <dir>" >&2; exit 2; }
     [ -d "$dest" ] || { echo "$dest is not a directory" >&2; exit 1; }
     need_state_in_home
@@ -333,9 +374,10 @@ backup() {
         echo "leaving out $p"
     done
     backup_manifest > "$workdir/claude-backup/manifest.tsv"
+    mapfile -t plans < <(backup_plans)
     # a partial file must not sync, so write next to it and rename
     tar -cf - -C "$HOME" ${excludes[@]+"${excludes[@]}"} \
-            .claude/projects \
+            .claude/projects ${plans[@]+"${plans[@]}"} \
             "${state_dir#"$HOME"/}" \
             -C "$workdir" claude-backup/manifest.tsv |
         zstd -q -T0 |
