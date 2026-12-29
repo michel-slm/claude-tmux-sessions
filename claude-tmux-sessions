@@ -487,25 +487,31 @@ idle() {
     fi
 }
 
-# name, state (running, saved or paused), days since the transcript
-# last changed and directory of each session of this container
+# the sessions of this container: the saved ones, then the paused
+# ones, each with its state (running, or saved or paused when it is
+# not), the days since a message was typed in it, and its directory
 list() {
-    local running f kind name cwd id d st
+    local running f title kind name cwd id d st rows
     running=$(live_sessions | cut -f3)
     for f in "$state" "$paused"; do
-        [ -e "$f" ] || continue
-        kind=saved
-        [ "$f" = "$state" ] || kind=paused
-        while IFS=$'\t' read -r name cwd id _; do
+        [ -s "$f" ] || continue
+        if [ "$f" = "$state" ]; then
+            title=Active kind=saved
+        else
+            title=Paused kind=paused
+        fi
+        rows=$(while IFS=$'\t' read -r name cwd id _; do
             st=$kind
-            if [ $kind = saved ] && grep -qxF "$id" <<<"$running"; then
-                st=running
-            fi
+            if grep -qxF "$id" <<<"$running"; then st=running; fi
             d=$(idle_days "$id")
-            printf '%s\t%s\t%s\t%s\n' "$name" "$st" "${d:+${d}d}" "$cwd"
-        done < "$f"
-    done | sed 's/\t\t/\t-\t/' |
-        column -t -s $'\t' -N NAME,STATE,IDLE,DIRECTORY
+            if [ -n "$d" ]; then d=${d}d; else d=-; fi
+            printf '%s\t%s\t%s\t%s\n' "$name" "$st" "$d" "$cwd"
+        done < "$f")
+        [ "$f" = "$state" ] || echo
+        echo "$title:"
+        column -t -s $'\t' -N NAME,STATE,IDLE,DIRECTORY <<<"$rows" |
+            sed 's/^/  /'
+    done
 }
 
 # the directory a project's sessions started in: the first "cwd" in its
