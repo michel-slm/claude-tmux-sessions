@@ -54,9 +54,12 @@ tmux window is named after its session:
 |---|---|
 | `save` | record the live named sessions and their window order |
 | `sync` | `save`, then `rename` (what the Stop hook runs) |
-| `list` | show the saved snapshot |
+| `list` | show the saved and paused sessions, and the days since a message was typed in each |
 | `rename` | name the tmux windows after the sessions in them |
 | `resume [-n]` | start each saved session that isn't running, with `claude --resume`, in a new window, in the saved order |
+| `pause <name\|id>...` | keep a session, with its transcripts, but stop resuming it |
+| `unpause <name\|id>...` | start a paused session again in a new window |
+| `idle [-p] [days]` | list the sessions inactive for that many days (default 14); `-p` asks whether to pause each |
 | `backup <dir>` | write the snapshots, transcripts, memory and plans to one file in `<dir>`, encrypted with a passphrase |
 | `restore <file>` | put a backup's files in place and list the directories missing on this machine |
 | `move [-n] <old dir> <new dir>` | after moving a directory, move its sessions' transcripts and memory along |
@@ -69,6 +72,25 @@ Start tmux and run `claude-tmux-sessions resume`. A save that finds no
 live sessions keeps the old snapshot, so the Stop hook firing early
 doesn't wipe it. `resume` refuses to start anything while a saved
 session's directory is missing.
+
+### Pausing sessions you don't need running
+
+A session you exit drops out of the snapshot at the next save, and
+`resume` no longer starts it. To keep one you will come back to
+without running it, pause it: `claude-tmux-sessions pause <name>`.
+Paused sessions stay in `list` and in backups, `resume` skips them,
+and `unpause <name>` starts one again in a new window. Pausing a
+running session doesn't stop it: exit it with `/exit`. If you start a
+paused session again yourself (`claude --resume`), it is no longer
+paused.
+
+A session counts as inactive when nothing has been typed in it for 14
+days, or `CLAUDE_PAUSE_AFTER` days. Messages from other sessions,
+background results and slash commands don't count; for a transcript
+with no typed message, the time it last changed is used. `idle` lists those sessions,
+and `idle -p` asks about each one whether to pause it. `resume` asks
+the same about the inactive sessions it would start, when run in a
+terminal; otherwise it lists them.
 
 ### Moving to another machine
 
@@ -87,7 +109,7 @@ name starts with or by its path in the session's transcript; one no
 session can be found for is left out and reported. `restore` keeps a
 local file that is newer than the backup's, and exits 3 if a saved
 session's directory doesn't exist yet: clone or create it, then
-resume. Paths are kept as they are, so both machines need the same
+resume. A paused session's missing directory is only listed. Paths are kept as they are, so both machines need the same
 home directory.
 
 To keep some sessions out of backups (work under embargo, a client's
@@ -133,6 +155,7 @@ container. Without containers there is a single snapshot.
 | Variable | Meaning |
 |---|---|
 | `CLAUDE_BACKUP_EXCLUDE` | directories, separated by `:`, whose sessions `backup` leaves out |
+| `CLAUDE_PAUSE_AFTER` | days without activity after which `idle` and `resume` suggest pausing a session; default 14 |
 | `CLAUDE_TMUX` | the tmux program to use, overriding the one recorded for each session |
 | `CLAUDE_TMUX_SOCKET` | the tmux server name (`tmux -L`) for sessions saved outside tmux; default `claude` |
 
@@ -140,7 +163,8 @@ Without `CLAUDE_TMUX`, a session goes back to the tmux program that
 ran its server when it was saved; for older snapshots, `opentmux` is
 used if installed, otherwise `tmux`.
 
-Snapshots are kept in `${XDG_STATE_HOME:-~/.local/state}/claude-tmux-sessions/`.
+Snapshots, and the lists of paused sessions, are kept in
+`${XDG_STATE_HOME:-~/.local/state}/claude-tmux-sessions/`.
 
 ## License
 

@@ -12,7 +12,14 @@
 #   claude-tmux-sessions rename        name the existing windows after the
 #                                      sessions running in them
 #   claude-tmux-sessions sync          save, then rename (for a Stop hook)
-#   claude-tmux-sessions list          show the saved snapshot
+#   claude-tmux-sessions list          show the saved and paused sessions
+#   claude-tmux-sessions pause <name|id>...
+#                                      keep a session, but stop resuming it
+#   claude-tmux-sessions unpause <name|id>...
+#                                      resume a paused session in a window
+#   claude-tmux-sessions idle [-p|--pause] [days]
+#                                      list sessions inactive that long
+#                                      (-p: ask whether to pause each)
 #   claude-tmux-sessions backup <dir>  save, then write the snapshots,
 #                                      transcripts and plans, encrypted,
 #                                      to a file in <dir>
@@ -43,6 +50,18 @@
 # start any session while a saved session's directory is missing, so
 # the checkouts can be cloned first.
 #
+# Exiting a session drops it from the next save. To keep one without
+# running it, `pause` it: it moves to <container>.paused next to the
+# snapshot, which save leaves alone and resume skips, and stays in
+# backups. A session still running when paused is left to exit
+# (`/exit`); one started again by hand, under another pid, is no longer
+# paused. `unpause` opens it in a new window, as resume would. `idle`
+# lists the sessions with no message typed in them (in their
+# transcript, `"origin":{"kind":"human"}`; else the transcript's time)
+# for a number of days (default $CLAUDE_PAUSE_AFTER, else 14), and
+# with -p asks whether to pause each; resume asks the same, on a
+# terminal, before starting idle ones.
+#
 # `backup` moves sessions to another machine, e.g. through a synced
 # folder: it writes claude-backup-<host>-<time>.tar.zst.gpg with every
 # container's snapshot, ~/.claude/projects (transcripts and memory) and
@@ -54,7 +73,8 @@
 # `restore` decrypts one, copies in each file that is missing here or
 # older (a newer local transcript is kept), and lists the session and
 # transcript directories that don't exist on this machine; it exits 3
-# if any session directory is missing. Paths are kept as they were, so
+# if any session directory is missing, but not for a paused session's
+# directory. Paths are kept as they were, so
 # the machines need the same home directory and container names.
 #
 # `move` is for a checkout or folder that moved (another owner, a
@@ -89,13 +109,20 @@
 # else opentmux if installed, else tmux), CLAUDE_TMUX_SOCKET (server
 # name for sessions saved outside tmux, default claude, i.e.
 # `tmux -L claude`), CLAUDE_BACKUP_EXCLUDE (directories, separated by
-# ":", whose sessions backup leaves out, e.g. work under embargo).
+# ":", whose sessions backup leaves out, e.g. work under embargo),
+# CLAUDE_PAUSE_AFTER (days without activity after which idle and resume
+# suggest pausing a session, default 14).
 set -euo pipefail
 umask 077
 
 container=${CONTAINER_ID:-host}
 state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/claude-tmux-sessions
 state=$state_dir/$container.tsv
+# the snapshot's columns plus the pid the session ran as when paused
+paused=$state_dir/$container.paused
+pause_after=${CLAUDE_PAUSE_AFTER:-14}
+# the attach commands for the servers windows were opened on
+declare -A attach=()
 # extra gpg options for backup and restore (used by tests)
 read -ra gpg_opts <<<"${CLAUDE_BACKUP_GPG_OPTS:-}"
 IFS=: read -ra backup_exclude <<<"${CLAUDE_BACKUP_EXCLUDE:-}"
@@ -203,24 +230,153 @@ located_sessions() {
 }
 
 save() {
-    local tmp
-    # name, cwd, sessionId, socket, tmux program; in window order
-    tmp=$(located_sessions | cut -f1-3,5,6)
-    if [ -z "$tmp" ]; then
+    local rows
+    # name, cwd, sessionId, pid, socket, tmux program; in window order
+    rows=$(located_sessions | cut -f1-6)
+    if [ -z "$rows" ]; then
         echo "no live sessions in $container; keeping $state" >&2
         return 0
     fi
     mkdir -p "$(dirname "$state")"
-    printf '%s\n' "$tmp" > "$state.new"
+    if [ -s "$paused" ]; then
+        # a paused session running under another pid was started again
+        # by hand, so it is no longer paused; one still running as it
+        # was when paused stays out of the snapshot
+        awk -F '\t' 'NR == FNR {live[$3] = $4; next}
+            !($3 in live) || live[$3] == $6' <(printf '%s\n' "$rows") \
+            "$paused" > "$paused.new"
+        mv "$paused.new" "$paused"
+        # FILENAME, not NR == FNR: the paused list may now be empty
+        rows=$(awk -F '\t' -v paused="$paused" \
+            'FILENAME == paused {p[$3] = $6; next}
+            !($3 in p && p[$3] == $4)' "$paused" <(printf '%s\n' "$rows"))
+    fi
+    printf '%s\n' "$rows" | cut -f1-3,5,6 | sed '/^$/d' > "$state.new"
     mv "$state.new" "$state"
 }
 
+# the rows of file $1 whose name or session id is $2
+rows_for() {
+    [ -e "$1" ] || return 0
+    awk -F '\t' -v a="$2" '$1 == a || $3 == a' "$1"
+}
+
+# file $1 without the row of session id $2
+drop_row() {
+    awk -F '\t' -v id="$2" '$3 != id' "$1" > "$1.new"
+    mv "$1.new" "$1"
+}
+
+# whole days since the last message I typed in session $1, or, with
+# none found, since its transcript last changed; nothing when it has no
+# transcript. Peer messages, background results and slash commands
+# don't count, and neither do the writes a backup's restore makes
+idle_days() {
+    local f t
+    f=$(find "$HOME/.claude/projects" -mindepth 2 -maxdepth 2 \
+        -name "$1.jsonl" -printf '%T@\t%p\n' 2>/dev/null |
+        sort -n | tail -n 1 | cut -f2-)
+    [ -n "$f" ] || return 0
+    # newest first; jq stops at the first match, so the pipeline can
+    # fail (141, or 1 with no match): go by the output
+    t=$(tac "$f" | grep -F '"origin":{"kind":"human"}' |
+        jq -nrR 'first(inputs | fromjson?
+            | select(.type == "user" and .origin.kind == "human")
+            | .timestamp)' 2>/dev/null || true)
+    if [ -n "$t" ]; then
+        t=$(date -d "$t" +%s)
+    else
+        t=$(stat -c %Y "$f")
+    fi
+    echo $(( ($(date +%s) - t) / 86400 ))
+}
+
+# days<TAB>snapshot row for each saved session whose transcript has not
+# changed for $1 days or more, the longest idle first
+idle_rows() {
+    local row d
+    [ -s "$state" ] || return 0
+    while IFS= read -r row; do
+        d=$(idle_days "$(cut -f3 <<<"$row")")
+        if [ -n "$d" ] && [ "$d" -ge "$1" ]; then
+            printf '%s\t%s\n' "$d" "$row"
+        fi
+    done < "$state" | sort -t $'\t' -k1,1nr -k2,2f
+}
+
+# move snapshot row $1 to the paused list, with the pid it runs as
+pause_row() {
+    local name id loc
+    name=$(cut -f1 <<<"$1")
+    id=$(cut -f3 <<<"$1")
+    # pid<TAB>tmux session:window, when it is running
+    loc=$(located_sessions |
+        awk -F '\t' -v OFS='\t' -v id="$id" '$3 == id {print $4, $7 ":" $8}')
+    mkdir -p "$state_dir"
+    awk -F '\t' -v OFS='\t' -v pid="${loc%%$'\t'*}" \
+        '{print $1, $2, $3, $4, $5, pid}' <<<"$1" >> "$paused"
+    drop_row "$state" "$id"
+    case $loc in
+        "") echo "paused $name" ;;
+        *$'\t':) echo "paused $name; it is still running: exit it with /exit" ;;
+        *) echo "paused $name; it is still running in window" \
+            "${loc#*$'\t'}: exit it there with /exit" ;;
+    esac
+}
+
+# ask on the terminal whether to pause each session in idle_rows
+# output $1
+ask_pause() {
+    local d row ans
+    while IFS=$'\t' read -r d row; do
+        [ -n "$row" ] || continue
+        read -r -p "$(cut -f1 <<<"$row"): inactive for $d days; pause it? [y/N] " \
+            ans </dev/tty
+        case $ans in [yY]*) pause_row "$row" ;; esac
+    done <<<"$1"
+}
+
+# open a window for session $3 named $1 in directory $2, on the server
+# at socket $4 run by tmux program $5
+open_window() {
+    local name=$1 cwd=$2 id=$3 sock=$4 bin=$5 cmd
+    # then a shell, so the window stays open if claude exits
+    cmd="claude --resume $id; exec ${SHELL:-/bin/bash}"
+    if tmux_at "$bin" "$sock" has-session 2>/dev/null; then
+        # append after the last window, keeping the saved order
+        tmux_at "$bin" "$sock" new-window -d -a -t '{end}' -n "$name" \
+            -c "$cwd" "$cmd"
+    else
+        [ -z "$sock" ] || mkdir -p -m 700 "$(dirname "$sock")"
+        tmux_at "$bin" "$sock" new-session -d -n "$name" -c "$cwd" "$cmd"
+    fi
+    echo "opened window '$name'"
+    attach["$(pick_bin "$bin") $(server_opt "$sock") attach"]=1
+}
+
+print_attach() {
+    local cmd
+    for cmd in "${!attach[@]}"; do
+        echo "attach with: $cmd"
+    done
+}
+
 resume() {
-    local dry=0 running missing name cwd id sock bin cmd
-    declare -A attach=()
+    local dry=0 running idle missing name cwd id sock bin
     case "${1:-}" in -n|--dry-run) dry=1 ;; esac
     [ -s "$state" ] || { echo "no snapshot at $state" >&2; exit 1; }
     running=$(live_sessions | cut -f3)
+    # idle sessions that would start: ask whether to pause them instead
+    idle=$(idle_rows "$pause_after" |
+        awk -F '\t' 'NR == FNR {r[$1]; next} !($4 in r)' \
+            <(printf '%s\n' "$running") -)
+    if [ -n "$idle" ] && [ $dry = 0 ] && [ -t 0 ]; then
+        ask_pause "$idle"
+    elif [ -n "$idle" ]; then
+        echo "inactive for $pause_after days or more; pause them with" \
+            "pause <name>, or answer for each with idle -p:"
+        awk -F '\t' '{print "  " $2 ": " $1 " days"}' <<<"$idle"
+    fi
     # check every directory before starting anything
     missing=$(while IFS=$'\t' read -r name cwd id _; do
         grep -qxF "$id" <<<"$running" || [ -d "$cwd" ] ||
@@ -242,22 +398,114 @@ resume() {
                 "claude --resume $id"
             continue
         fi
-        # then a shell, so the window stays open if claude exits
-        cmd="claude --resume $id; exec ${SHELL:-/bin/bash}"
-        if tmux_at "$bin" "$sock" has-session 2>/dev/null; then
-            # append after the last window, keeping the saved order
-            tmux_at "$bin" "$sock" new-window -d -a -t '{end}' -n "$name" \
-                -c "$cwd" "$cmd"
-        else
-            [ -z "$sock" ] || mkdir -p -m 700 "$(dirname "$sock")"
-            tmux_at "$bin" "$sock" new-session -d -n "$name" -c "$cwd" "$cmd"
-        fi
-        echo "opened window '$name'"
-        attach["$(pick_bin "$bin") $(server_opt "$sock") attach"]=1
+        open_window "$name" "$cwd" "$id" "$sock" "$bin"
     done < "$state"
-    for cmd in "${!attach[@]}"; do
-        echo "attach with: $cmd"
+    print_attach
+}
+
+# the single row of file $1 for name or session id $2, or a message
+# saying why there is none
+one_row() {
+    local rows
+    rows=$(rows_for "$1" "$2")
+    if [ -z "$rows" ]; then
+        return 1
+    elif [ "$(wc -l <<<"$rows")" -gt 1 ]; then
+        echo "$2 names several sessions; give the session id" >&2
+        return 2
+    fi
+    echo "$rows"
+}
+
+pause() {
+    local a row rc=0
+    [ $# -gt 0 ] || { echo "usage: $0 pause <name|id>..." >&2; exit 2; }
+    save
+    for a; do
+        if row=$(one_row "$state" "$a"); then
+            pause_row "$row"
+        elif [ $? = 2 ]; then
+            rc=1
+        elif [ -n "$(rows_for "$paused" "$a")" ]; then
+            echo "$a is already paused"
+        else
+            echo "no saved session $a in $container" >&2
+            rc=1
+        fi
     done
+    return $rc
+}
+
+unpause() {
+    local a row name cwd id sock bin running rc=0
+    [ $# -gt 0 ] || { echo "usage: $0 unpause <name|id>..." >&2; exit 2; }
+    running=$(live_sessions | cut -f3)
+    for a; do
+        if ! row=$(one_row "$paused" "$a"); then
+            [ -n "$(rows_for "$paused" "$a")" ] ||
+                echo "no paused session $a in $container" >&2
+            rc=1
+            continue
+        fi
+        row=$(cut -f1-5 <<<"$row")
+        IFS=$'\t' read -r name cwd id sock bin <<<"$row"
+        if ! grep -qxF "$id" <<<"$running" && [ ! -d "$cwd" ]; then
+            echo "$name: $cwd is missing; clone or create it first" >&2
+            rc=1
+            continue
+        fi
+        drop_row "$paused" "$id"
+        printf '%s\n' "$row" >> "$state"
+        if grep -qxF "$id" <<<"$running"; then
+            echo "unpaused $name, which is running"
+        else
+            open_window "$name" "$cwd" "$id" "$sock" "$bin"
+        fi
+    done
+    print_attach
+    return $rc
+}
+
+idle() {
+    local ask=0 days rows
+    case "${1:-}" in -p|--pause) ask=1; shift ;; esac
+    days=${1:-$pause_after}
+    case $days in ''|*[!0-9]*)
+        echo "usage: $0 idle [-p|--pause] [days]" >&2; exit 2 ;;
+    esac
+    save
+    rows=$(idle_rows "$days")
+    if [ -z "$rows" ]; then
+        echo "no session in $container inactive for $days days or more"
+    elif [ $ask = 1 ]; then
+        { : </dev/tty; } 2>/dev/null ||
+            { echo "idle -p asks on a terminal; there is none" >&2; exit 2; }
+        ask_pause "$rows"
+    else
+        awk -F '\t' -v OFS='\t' '{print $2, $1 " days", $3}' <<<"$rows" |
+            column -t -s $'\t'
+    fi
+}
+
+# name, state (running, saved or paused), days since the transcript
+# last changed and directory of each session of this container
+list() {
+    local running f kind name cwd id d st
+    running=$(live_sessions | cut -f3)
+    for f in "$state" "$paused"; do
+        [ -e "$f" ] || continue
+        kind=saved
+        [ "$f" = "$state" ] || kind=paused
+        while IFS=$'\t' read -r name cwd id _; do
+            st=$kind
+            if [ $kind = saved ] && grep -qxF "$id" <<<"$running"; then
+                st=running
+            fi
+            d=$(idle_days "$id")
+            printf '%s\t%s\t%s\t%s\n' "$name" "$st" "${d:+${d}d}" "$cwd"
+        done < "$f"
+    done | sed 's/\t\t/\t-\t/' |
+        column -t -s $'\t' -N NAME,STATE,IDLE,DIRECTORY
 }
 
 # the directory a project's sessions started in: the first "cwd" in its
@@ -296,13 +544,17 @@ excluded_projects() {
 }
 
 # kind<TAB>label<TAB>directory for what a backup needs on the other
-# machine: each saved session's directory, then each project's, except
-# the folders named in the array skip
+# machine: each saved session's directory, each paused one's, then each
+# project's, except the folders named in the array skip
 backup_manifest() {
     local f d cwd
     for f in "$state_dir"/*.tsv; do
         [ -e "$f" ] || continue
         cut -f1,2 "$f" | sed "s|^|session\t$(basename "$f" .tsv)/|"
+    done
+    for f in "$state_dir"/*.paused; do
+        [ -e "$f" ] || continue
+        cut -f1,2 "$f" | sed "s|^|paused\t$(basename "$f" .paused)/|"
     done
     for d in "$HOME"/.claude/projects/*/; do
         d=${d%/}
@@ -525,7 +777,7 @@ move() {
         exit 1
     fi
 
-    rows=$(for f in "$state_dir"/*.tsv; do
+    rows=$(for f in "$state_dir"/*.tsv "$state_dir"/*.paused; do
         [ -e "$f" ] || continue
         awk -F '\t' -v old="$old" -v c="$(basename "$f" .tsv)" \
             '$2 == old || index($2, old "/") == 1 {print "  " c ": " $1}' "$f"
@@ -571,7 +823,7 @@ move() {
         [ ! -d "$src" ] || echo "left behind in $src: $(ls -A "$src")" >&2
     done <<<"$plan"
 
-    for f in "$state_dir"/*.tsv; do
+    for f in "$state_dir"/*.tsv "$state_dir"/*.paused; do
         [ -e "$f" ] || continue
         tmp=$f.new
         awk -F '\t' -v OFS='\t' -v old="$old" -v new="$new" '
@@ -618,9 +870,12 @@ case "${1:-}" in
     resume) shift; resume "$@" ;;
     rename) rename ;;
     sync) save; rename ;;
-    list) column -t -s $'\t' "$state" ;;
+    list) list ;;
+    pause) shift; pause "$@" ;;
+    unpause) shift; unpause "$@" ;;
+    idle) shift; idle "$@" ;;
     backup) shift; backup "$@" ;;
     restore) shift; restore "$@" ;;
     move) shift; move "$@" ;;
-    *) sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
