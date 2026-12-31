@@ -920,7 +920,11 @@ move() {
             if [ "$rel" = memory/MEMORY.md ] && [ -e "$dest/$rel" ]; then
                 # append the index lines the destination lacks
                 tmp=$(grep -vxF -f "$dest/$rel" "$src/$rel" || true)
-                [ -z "$tmp" ] || printf '%s\n' "$tmp" >> "$dest/$rel"
+                if [ -n "$tmp" ]; then
+                    # its last line may have no newline
+                    [ -z "$(tail -c 1 "$dest/$rel")" ] || echo >> "$dest/$rel"
+                    printf '%s\n' "$tmp" >> "$dest/$rel"
+                fi
                 rm "$src/$rel"
             else
                 mkdir -p "$(dirname "$dest/$rel")"

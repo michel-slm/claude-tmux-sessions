@@ -98,6 +98,16 @@ unchanged() { diff <(echo "$before") <(snapshot); }
     diff "$(dir_of "$new")/memory/MEMORY.md" <(printf '%s\n' '- new' '- both' '- old')
 }
 
+@test "move: merges into a MEMORY.md without a newline at its end" {
+    project "$old" "$(sid 1)"
+    project "$new" "$(sid 2)"
+    mkdir "$(dir_of "$old")/memory" "$(dir_of "$new")/memory"
+    echo '- old' > "$(dir_of "$old")/memory/MEMORY.md"
+    printf '%s' '- new' > "$(dir_of "$new")/memory/MEMORY.md"
+    run -0 cts move "$old" "$new"
+    diff "$(dir_of "$new")/memory/MEMORY.md" <(printf '%s\n' '- new' '- old')
+}
+
 @test "move: a file in both folders stops it" {
     project "$old" "$(sid 1)"
     project "$old/sub" "$(sid 3)"
