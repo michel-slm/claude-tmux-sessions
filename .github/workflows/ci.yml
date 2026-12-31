@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    container: debian:sid
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends shellcheck
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: shellcheck --version
+      - run: shellcheck -x claude-tmux-sessions tests/*.bash tests/*.bats
+
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:sid
+            install: >-
+              apt-get update && apt-get install -y --no-install-recommends
+              bats gpg gpg-agent gpgconf jq zstd
+          - image: ubuntu:26.04
+            install: >-
+              apt-get update && apt-get install -y --no-install-recommends
+              bats gpg gpg-agent gpgconf jq zstd
+          - image: fedora:latest
+            install: >-
+              dnf install -y --setopt=install_weak_deps=False
+              bats diffutils gnupg2 jq tar zstd
+    name: test (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 10
+    steps:
+      - run: ${{ matrix.install }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - run: gpg --version && bats --version
+      - run: bats --print-output-on-failure tests

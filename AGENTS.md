@@ -6,13 +6,15 @@ the script prints (`sed -n '2,35p'`) matching the header.
 
 ## Checks
 
-- `bash -n claude-tmux-sessions` and `shellcheck claude-tmux-sessions`
-  (SC2174 at the socket `mkdir` is known and harmless)
-- Test against a throwaway `HOME`, never the real `~/.claude`: make
-  project folders with a `.jsonl` holding `{"cwd":"..."}`, and pass
-  `CLAUDE_BACKUP_GPG_OPTS="--batch --pinentry-mode loopback
-  --passphrase test"` with a scratch `GNUPGHOME` for backup and
-  restore
+- `shellcheck -x claude-tmux-sessions tests/*.bash tests/*.bats`
+- `bats tests` (BATS 1.5 or later). CI runs both
+- A fix comes with a test that fails without it
+- Test only against a throwaway `HOME`, never the real `~/.claude`:
+  `tests/common.bash` sets one up, with its own GnuPG home and
+  stand-ins for tmux and the passphrase prompt. In a test, run the
+  script with `cts`, which refuses any other home
+- The tests cover `backup`, `verify` and `restore` so far; try a change
+  to another command by hand, the same way
 - Commands that would touch real sessions (`resume`, `move`) get
   `-n` first
 

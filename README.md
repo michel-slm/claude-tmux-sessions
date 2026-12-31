@@ -174,6 +174,21 @@ used if installed, otherwise `tmux`.
 Snapshots, and the lists of paused sessions, are kept in
 `${XDG_STATE_HOME:-~/.local/state}/claude-tmux-sessions/`.
 
+## Tests
+
+With [BATS](https://bats-core.readthedocs.io/) 1.5 or later (the `bats`
+package on Debian, Fedora and Ubuntu):
+
+```sh
+bats tests
+bats -f 'wrong passphrase' tests      # only the tests matching this
+```
+
+They run in a throwaway home directory, and never reach your sessions or
+tmux. They cover `backup`, `verify` and `restore`. The real passphrase
+prompt is replaced by a stand-in, so it needs trying by hand. CI runs the
+tests on Debian sid, Fedora and Ubuntu 26.04.
+
 ## License
 
 MIT; see [LICENSE](LICENSE).

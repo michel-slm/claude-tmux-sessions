@@ -351,6 +351,7 @@ open_window() {
         tmux_at "$bin" "$sock" new-window -d -a -t '{end}' -n "$name" \
             -c "$cwd" "$cmd"
     else
+        # shellcheck disable=SC2174  # its parent, /tmp, exists
         [ -z "$sock" ] || mkdir -p -m 700 "$(dirname "$sock")"
         tmux_at "$bin" "$sock" new-session -d -n "$name" -c "$cwd" "$cmd"
     fi
