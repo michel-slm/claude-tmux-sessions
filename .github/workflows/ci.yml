@@ -26,15 +26,18 @@ jobs:
           - image: debian:sid
             install: >-
               apt-get update && apt-get install -y --no-install-recommends
-              bats gpg gpg-agent gpgconf jq zstd
+              bats bsdextrautils bsdutils ca-certificates git gpg gpg-agent
+              gpgconf jq tmux zstd
           - image: ubuntu:26.04
             install: >-
               apt-get update && apt-get install -y --no-install-recommends
-              bats gpg gpg-agent gpgconf jq zstd
+              bats bsdextrautils bsdutils ca-certificates git gpg gpg-agent
+              gpgconf jq tmux zstd
           - image: fedora:latest
             install: >-
               dnf install -y --setopt=install_weak_deps=False
-              bats diffutils gnupg2 jq tar zstd
+              bats diffutils git-core gnupg2 jq tar tmux util-linux
+              util-linux-script zstd
     name: test (${{ matrix.image }})
     runs-on: ubuntu-latest
     container: ${{ matrix.image }}
@@ -42,5 +45,5 @@ jobs:
     steps:
       - run: ${{ matrix.install }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-      - run: gpg --version && bats --version
+      - run: gpg --version && tmux -V && bats --version
       - run: bats --print-output-on-failure tests

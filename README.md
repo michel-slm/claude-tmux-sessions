@@ -184,9 +184,10 @@ bats tests
 bats -f 'wrong passphrase' tests      # only the tests matching this
 ```
 
-They run in a throwaway home directory, and never reach your sessions or
-tmux. They cover `backup`, `verify` and `restore`. The real passphrase
-prompt is replaced by a stand-in, so it needs trying by hand. CI runs the
+They need git, script (util-linux) and what the script itself does. They
+run in a throwaway home directory, with a stand-in for `claude` and a tmux
+server of their own, and never reach your sessions. The real passphrase
+prompt is replaced by a stand-in too, so it needs trying by hand. CI runs the
 tests on Debian sid, Fedora and Ubuntu 26.04.
 
 ## License

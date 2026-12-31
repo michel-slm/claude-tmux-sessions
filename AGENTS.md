@@ -10,11 +10,9 @@ the script prints (`sed -n '2,35p'`) matching the header.
 - `bats tests` (BATS 1.5 or later). CI runs both
 - A fix comes with a test that fails without it
 - Test only against a throwaway `HOME`, never the real `~/.claude`:
-  `tests/common.bash` sets one up, with its own GnuPG home and
-  stand-ins for tmux and the passphrase prompt. In a test, run the
-  script with `cts`, which refuses any other home
-- The tests cover `backup`, `verify` and `restore` so far; try a change
-  to another command by hand, the same way
+  `tests/common.bash` sets one up, with its own GnuPG home and tmux
+  server, and stand-ins for `claude` and the passphrase prompt. In a
+  test, run the script with `cts`, which refuses any other home
 - Commands that would touch real sessions (`resume`, `move`) get
   `-n` first
 

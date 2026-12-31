@@ -33,18 +33,20 @@ make_home() {
     echo "pinentry-program $bin/no-pinentry" > "$GNUPGHOME/gpg-agent.conf"
 }
 
-# run the script, only ever on the throwaway home
-cts() {
+# run a command, only ever on the throwaway home
+cts_guard() {
     [[ $HOME = "$BATS_TEST_TMPDIR"/* && $GNUPGHOME = "$BATS_TEST_TMPDIR"/* &&
         $CLAUDE_TMUX = "$BATS_TEST_TMPDIR"/* ]] || {
         echo "not the throwaway home: $HOME" >&2
         return 99
     }
-    "$script" "$@"
+    "$@"
 }
+cts() { cts_guard "$script" "$@"; }
 
 # for teardown: the script removes its work directory, whatever happened
 clean_up() {
+    stop_sessions
     gpgconf --homedir "$GNUPGHOME" --kill all
     empty "$TMPDIR" || { echo "left in the work directory"; return 1; }
     [ ! -e "$tmp/asked" ] || { cat "$tmp/asked"; return 1; }
@@ -76,6 +78,9 @@ project() {
         > "$d/$2.jsonl"
 }
 
+# the project folder of directory $1
+dir_of() { echo "$projects/${1//[^A-Za-z0-9]/-}"; }
+
 # a session id made of the digit $1
 sid() { echo "00000000-0000-0000-0000-000000000000" | tr 0 "$1"; }
 
@@ -89,4 +94,84 @@ stand_in() {
         echo 'exec "$real" "$@"'
     } > "$bin/$1"
     chmod +x "$bin/$1"
+}
+
+# --- running sessions
+
+# Put a stand-in for claude in PATH. It records itself the way Claude Code does
+# and then waits; its session's name is in $HOME/names/<session id>.
+fake_claude() {
+    mkdir -p "$HOME/names" "$HOME/.claude/sessions"
+    mkfifo "$HOME/block"
+    cat > "$bin/claude" <<'END'
+#!/bin/bash
+# claude --resume <session id> [kind] [name source]
+jq -n --arg name "$(cat "$HOME/names/$2")" --arg cwd "$PWD" --arg id "$2" \
+    --arg kind "${3:-interactive}" --arg source "${4:-user}" --argjson pid $$ \
+    '{$name, $cwd, sessionId: $id, $kind, nameSource: $source, $pid}' \
+    > "$HOME/.claude/sessions/$$.new"
+mv "$HOME/.claude/sessions/$$.new" "$HOME/.claude/sessions/$$.json"
+read -r _ <> "$HOME/block"
+END
+    chmod +x "$bin/claude"
+}
+
+# start <name> <dir> <session id> [kind] [name source]: a session outside tmux
+start() {
+    local n
+    n=$(started)
+    echo "$1" > "$HOME/names/$3"
+    mkdir -p "$2"
+    (cd "$2" && exec claude --resume "${@:3}") < /dev/null > /dev/null 2>&1 3>&- &
+    wait_for $((n + 1))
+}
+started() { find "$HOME/.claude/sessions" -name '*.json' | wc -l; }
+# until $1 sessions have started
+wait_for() {
+    local i
+    for ((i = 0; i < 100; i++)); do
+        [ "$(started)" -lt "$1" ] || return 0
+        sleep 0.1
+    done
+    echo "only $(started) of $1 sessions started"
+    return 1
+}
+# the process id of session $1
+pid_of() { jq -r --arg id "$1" 'select(.sessionId == $id) | .pid' "$HOME"/.claude/sessions/*.json; }
+stop() {
+    local pid
+    pid=$(pid_of "$1")
+    kill "$pid"
+    while [ -e "/proc/$pid" ]; do sleep 0.05; done
+    rm "$HOME/.claude/sessions/$pid.json"
+}
+
+# use a real tmux, on a server of the test's own
+real_tmux() {
+    local real
+    real=$(command -v tmux || command -v opentmux)
+    printf '#!/bin/bash\nexec %q -f /dev/null "$@"\n' "$real" > "$bin/own-tmux"
+    chmod +x "$bin/own-tmux"
+    export CLAUDE_TMUX=$bin/own-tmux TMUX_TMPDIR=$tmp/run SHELL=/bin/sh
+    socket=$TMUX_TMPDIR/tmux-$(id -u)/claude
+}
+windows() { "$CLAUDE_TMUX" -S "$socket" list-windows -a -F "${1:-#{window_name\}}"; }
+
+stop_sessions() {
+    local f pid
+    [ -z "${socket:-}" ] || "$CLAUDE_TMUX" -S "$socket" kill-server 2> /dev/null || true
+    for f in "$HOME"/.claude/sessions/*.json; do
+        [ -e "$f" ] || continue
+        pid=$(jq .pid "$f")
+        [ "$(cat "/proc/$pid/comm" 2> /dev/null)" != claude ] || kill "$pid"
+    done
+}
+
+# on_terminal <letters> <command>...: run the script on a terminal, giving the
+# answers there
+on_terminal() {
+    local cmd
+    printf -v cmd '%q ' "$script" "${@:2}"
+    # shellcheck disable=SC2001
+    sed 's/./&\n/g' <<<"$1" | cts_guard script -qec "$cmd" /dev/null | tr -d '\r'
 }

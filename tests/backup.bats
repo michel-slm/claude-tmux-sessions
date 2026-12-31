@@ -23,8 +23,6 @@ setup() {
 }
 teardown() { clean_up; }
 
-dir_of() { echo "$projects/${1//[^A-Za-z0-9]/-}"; }
-
 # make a backup, $file
 back_up() {
     cts backup "$out"
