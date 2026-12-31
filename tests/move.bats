@@ -21,11 +21,14 @@ snapshot() {
 }
 unchanged() { diff <(echo "$before") <(snapshot); }
 
-@test "move: transcripts go along" {
+@test "move: transcripts and memory go along" {
     project "$old" "$(sid 1)"
+    mkdir "$(dir_of "$old")/memory"
+    echo note > "$(dir_of "$old")/memory/note.md"
     run -0 cts move "$old" "$new"
     [ ! -e "$(dir_of "$old")" ]
     [ "$(jq -r .cwd "$(one "$new" 1)")" = "$new" ]
+    [ "$(cat "$(dir_of "$new")/memory/note.md")" = note ]
 }
 
 @test "move: only the cwd of the directory and those under it is rewritten" {
@@ -80,6 +83,19 @@ unchanged() { diff <(echo "$before") <(snapshot); }
     has '^merge '
     has 'test: one$'
     unchanged
+}
+
+@test "move: merges into a folder that exists" {
+    project "$old" "$(sid 1)"
+    project "$new" "$(sid 2)"
+    mkdir "$(dir_of "$old")/memory" "$(dir_of "$new")/memory"
+    printf '%s\n' '- both' '- old' > "$(dir_of "$old")/memory/MEMORY.md"
+    printf '%s\n' '- new' '- both' > "$(dir_of "$new")/memory/MEMORY.md"
+    run -0 cts move "$old" "$new"
+    [ ! -e "$(dir_of "$old")" ]
+    [ -e "$(one "$new" 1)" ]
+    [ -e "$(one "$new" 2)" ]
+    diff "$(dir_of "$new")/memory/MEMORY.md" <(printf '%s\n' '- new' '- both' '- old')
 }
 
 @test "move: a file in both folders stops it" {

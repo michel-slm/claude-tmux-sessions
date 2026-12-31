@@ -952,7 +952,9 @@ move() {
     # what is left to do by hand
     while IFS=$'\t' read -r _ dest; do
         [ -n "$dest" ] && [ -d "$dest/memory" ] || continue
-        grep -rlF "$old" "$dest/memory" | sed 's/^/mentions the old path: /'
+        # finding none is fine
+        { grep -rlF -- "$old" "$dest/memory" || true; } |
+            sed 's/^/mentions the old path: /'
     done <<<"$plan"
     if jq -e --arg d "$old" '.projects | has($d)' "$HOME/.claude.json" \
         >/dev/null 2>&1; then
