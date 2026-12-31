@@ -2,7 +2,7 @@
 
 One bash script, `claude-tmux-sessions`, documented in its header
 comment and in README.md. Keep the two in step, and the usage range
-the script prints (`sed -n '2,33p'`) matching the header.
+the script prints (`sed -n '2,35p'`) matching the header.
 
 ## Checks
 

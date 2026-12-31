@@ -16,7 +16,7 @@ Only sessions with a name count (`/rename` in a session, or
 
 - Linux (it reads `/proc`)
 - bash 4.4 or later, jq, tmux
-- for `backup` and `restore`: gpg, tar and zstd
+- for `backup`, `verify` and `restore`: gpg, tar and zstd
 
 It reads the files Claude Code keeps for each running session in
 `~/.claude/sessions/`, which are not a documented interface, so a
@@ -60,7 +60,8 @@ tmux window is named after its session:
 | `pause <name\|id>...` | keep a session, with its transcripts, but stop resuming it |
 | `unpause <name\|id>...` | start a paused session again in a new window |
 | `idle [-p] [days]` | list the sessions inactive for that many days (default 14); `-p` asks whether to pause each |
-| `backup <dir>` | write the snapshots, transcripts, memory and plans to one file in `<dir>`, encrypted with a passphrase |
+| `backup <dir>` | write the snapshots, transcripts, memory and plans to one file in `<dir>`, encrypted with a passphrase, and check it |
+| `verify <file>` | check that a backup can be decrypted and is complete, without unpacking it |
 | `restore <file>` | put a backup's files in place and list the directories missing on this machine |
 | `move [-n] <old dir> <new dir>` | after moving a directory, move its sessions' transcripts and memory along |
 
@@ -95,7 +96,7 @@ terminal; otherwise it lists them.
 ### Moving to another machine
 
 ```sh
-claude-tmux-sessions backup ~/Sync/backups     # gpg asks for a passphrase
+claude-tmux-sessions backup ~/Sync/backups     # gpg asks for a passphrase, then again
 # on the other machine:
 claude-tmux-sessions restore ~/Sync/backups/claude-backup-<host>-<time>.tar.zst.gpg
 claude-tmux-sessions resume -n
@@ -111,6 +112,13 @@ local file that is newer than the backup's, and exits 3 if a saved
 session's directory doesn't exist yet: clone or create it, then
 resume. A paused session's missing directory is only listed. Paths are kept as they are, so both machines need the same
 home directory.
+
+`backup` decrypts the file again and compares checksums before moving
+it into place, so a mistyped passphrase or a damaged file shows up at
+once. Sessions can keep running: tar names each transcript that changed
+while it was read, and the backup holds it as it was then. The file is
+prepared in `$TMPDIR` (default `/tmp`), and `restore` unpacks there,
+which takes as much space as `~/.claude/projects`.
 
 To keep some sessions out of backups (work under embargo, a client's
 code), list their directories in `CLAUDE_BACKUP_EXCLUDE`, separated

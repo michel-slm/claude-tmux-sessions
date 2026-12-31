@@ -22,7 +22,9 @@
 #                                      (-p: ask whether to pause each)
 #   claude-tmux-sessions backup <dir>  save, then write the snapshots,
 #                                      transcripts and plans, encrypted,
-#                                      to a file in <dir>
+#                                      to a file in <dir>, and check it
+#   claude-tmux-sessions verify <file> check that a backup can be decrypted
+#                                      and is complete
 #   claude-tmux-sessions restore <file>
 #                                      put a backup's transcripts and
 #                                      snapshots in place, and list the
@@ -66,7 +68,9 @@
 # folder: it writes claude-backup-<host>-<time>.tar.zst.gpg with every
 # container's snapshot, ~/.claude/projects (transcripts and memory) and
 # the sessions' plans in ~/.claude/plans, encrypted with `gpg
-# --symmetric` (gpg asks for the passphrase). The transcripts, memory
+# --symmetric` (gpg asks for the passphrase, and again to check that the
+# file decrypts to what was put in it, before it is moved into place).
+# `verify` checks an existing one. The transcripts, memory
 # and plans of sessions in a CLAUDE_BACKUP_EXCLUDE directory, or under
 # one, are left out, and so is a plan no session can be found for (by
 # the session id its name starts with, or its path in a transcript).
@@ -612,17 +616,66 @@ backup_plans() {
     done
 }
 
+# the machine's name: a container has its own, but shares the home
+# directory with the host
+host_name() {
+    { cat /run/host/etc/hostname 2>/dev/null || uname -n; } |
+        head -n 1 | cut -d. -f1 | tr -c 'A-Za-z0-9_\n-' _
+}
+
+# make the work directory, removed on exit. It is a global, and the trap
+# is on EXIT: with set -e a failure exits without returning, and the
+# trap runs after a function's locals are gone
+make_workdir() {
+    part=
+    workdir=$(mktemp -d)
+    trap 'rm -rf "$workdir"; [ -z "$part" ] || rm -f "$part"' EXIT
+}
+
+# ask whether to try again after a failure, e.g. a mistyped passphrase
+again() {
+    local answer=
+    read -r -p "$1 Try again? [y/N] " answer || true
+    [[ $answer = [yY]* ]]
+}
+
+# decrypt backup $1 without unpacking it, and check that it is whole:
+# gpg, zstd and tar read it to the end, and the manifest, which backup
+# puts last, is there. Leaves the list of files in $workdir/list and the
+# tar stream's checksum in $workdir/sum
+check_backup() {
+    local st hasher
+    rm -f "$workdir/stream"
+    mkfifo "$workdir/stream"
+    while :; do
+        sha256sum < "$workdir/stream" > "$workdir/sum" &
+        hasher=$!
+        st=(0 0 0 0)
+        gpg --decrypt --quiet --no-symkey-cache "${gpg_opts[@]}" "$1" |
+            zstd -q -d | tee "$workdir/stream" |
+            tar -tf - > "$workdir/list" || st=("${PIPESTATUS[@]}")
+        wait "$hasher"
+        [ "${st[*]}" != "0 0 0 0" ] || break
+        if [ "${st[0]}" = 0 ] || ! again "Could not decrypt $1."; then
+            echo "$1 is damaged or could not be decrypted" >&2
+            exit 1
+        fi
+    done
+    if [ "$(tail -n 1 "$workdir/list")" != claude-backup/manifest.tsv ]; then
+        echo "$1 is not a complete backup: its manifest is missing" >&2
+        exit 1
+    fi
+}
+
 backup() {
-    local dest=${1:-} p skip excludes=() plans
+    local dest=${1:-} p skip excludes=() plans out st hasher written
     [ -n "$dest" ] || { echo "usage: $0 backup <dir>" >&2; exit 2; }
     [ -d "$dest" ] || { echo "$dest is not a directory" >&2; exit 1; }
     need_state_in_home
+    out=$dest/claude-backup-$(host_name)-$(date +%Y%m%dT%H%M%S).tar.zst.gpg
+    [ ! -e "$out" ] || { echo "$out already exists" >&2; exit 1; }
     save
-    # global, and on EXIT: with set -e a failure exits without
-    # returning, and the trap runs after the function's locals are gone
-    out=$dest/claude-backup-$(hostname -s)-$(date +%Y%m%dT%H%M).tar.zst.gpg
-    workdir=$(mktemp -d)
-    trap 'rm -rf "$workdir"; rm -f "$out.part"' EXIT
+    make_workdir
     # nothing saved yet on this machine: no snapshot directory
     mkdir -p "$state_dir"
     mkdir "$workdir/claude-backup"
@@ -633,28 +686,76 @@ backup() {
     done
     backup_manifest > "$workdir/claude-backup/manifest.tsv"
     mapfile -t plans < <(backup_plans)
-    # a partial file must not sync, so write next to it and rename
+
+    # The checksum is of what tar wrote, to compare with what the backup
+    # decrypts to: running sessions keep writing to their transcripts, so
+    # the files themselves can't be compared
+    echo "Encrypting (gpg asks for a passphrase for the backup)"
+    mkfifo "$workdir/stream"
+    sha256sum < "$workdir/stream" > "$workdir/written" &
+    hasher=$!
+    st=(0 0 0 0)
+    # check_backup expects the manifest last
     tar -cf - -C "$HOME" ${excludes[@]+"${excludes[@]}"} \
             .claude/projects ${plans[@]+"${plans[@]}"} \
             "${state_dir#"$HOME"/}" \
             -C "$workdir" claude-backup/manifest.tsv |
-        zstd -q -T0 |
+        tee "$workdir/stream" | zstd -q -T0 |
         gpg --symmetric --cipher-algo AES256 --no-symkey-cache \
-            "${gpg_opts[@]}" -o "$out.part"
-    mv "$out.part" "$out"
-    echo "wrote $out ($(du -h "$out" | cut -f1))"
+            "${gpg_opts[@]}" -o "$workdir/backup.gpg" || st=("${PIPESTATUS[@]}")
+    wait "$hasher"
+    # tar exits 1 when a file changed or went away while it was read
+    case ${st[*]} in
+        "0 0 0 0") ;;
+        "1 0 0 0") echo "Warning: the files tar names above changed during" \
+            "the backup, which holds them as they were read" >&2 ;;
+        *) echo "the backup failed; nothing written to $dest" >&2; exit 1 ;;
+    esac
+
+    echo "Checking (gpg asks for the backup's passphrase again)"
+    check_backup "$workdir/backup.gpg"
+    written=$(cat "$workdir/written")
+    if [ -z "$written" ] || [ "$written" != "$(cat "$workdir/sum")" ]; then
+        echo "the backup doesn't decrypt to what was put in it;" \
+            "nothing written to $dest" >&2
+        exit 1
+    fi
+
+    # a partial file must not sync, so write next to it and rename
+    part=$out.part
+    cp "$workdir/backup.gpg" "$part"
+    sync "$part"
+    cmp "$workdir/backup.gpg" "$part"
+    mv "$part" "$out"
+    part=
+    echo "wrote and checked $out ($(du -h "$out" | cut -f1))"
+}
+
+verify() {
+    local file=${1:-}
+    [ -n "$file" ] || { echo "usage: $0 verify <file>" >&2; exit 2; }
+    [ -f "$file" ] || { echo "$file is not a file" >&2; exit 1; }
+    make_workdir
+    check_backup "$file"
+    echo "$file is complete: $(grep -vc '/$' "$workdir/list") files," \
+        "$(grep -c '^\.claude/projects/[^/]*/[^/]*\.jsonl$' "$workdir/list" ||
+            true) of them session transcripts"
 }
 
 restore() {
     local file=${1:-} kind label dir rc=0 have
     [ -n "$file" ] || { echo "usage: $0 restore <file>" >&2; exit 2; }
+    [ -f "$file" ] || { echo "$file is not a file" >&2; exit 1; }
     need_state_in_home
-    # global, and on EXIT: with set -e a failure exits without
-    # returning, and the trap runs after the function's locals are gone
-    workdir=$(mktemp -d)
-    trap 'rm -rf "$workdir"' EXIT
-    gpg --decrypt --no-symkey-cache "${gpg_opts[@]}" "$file" |
-        zstd -q -d | tar -C "$workdir" -xf -
+    make_workdir
+    # nothing is put in place unless all of it unpacked
+    until gpg --decrypt --quiet --no-symkey-cache "${gpg_opts[@]}" "$file" |
+            zstd -q -d | tar -C "$workdir" -xf -; do
+        again "Could not decrypt and unpack $file." || {
+            echo "nothing was restored" >&2; exit 1; }
+        rm -rf "$workdir"
+        mkdir "$workdir"
+    done
     # keep a local file that is newer than the backup's
     (cd "$workdir" && find .claude "${state_dir#"$HOME"/}" -type f) |
         while read -r f; do
@@ -881,7 +982,8 @@ case "${1:-}" in
     unpause) shift; unpause "$@" ;;
     idle) shift; idle "$@" ;;
     backup) shift; backup "$@" ;;
+    verify) shift; verify "$@" ;;
     restore) shift; restore "$@" ;;
     move) shift; move "$@" ;;
-    *) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
+    *) sed -n '2,35p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2 ;;
 esac
