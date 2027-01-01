@@ -628,6 +628,22 @@ find_excluded() {
     done
 }
 
+# a "~/" the shell left alone, as in a:~/b in fish, is the home directory;
+# any other relative path would leave out nothing without a word
+check_exclude() {
+    local i e
+    for i in "${!backup_exclude[@]}"; do
+        e=${backup_exclude[i]}
+        # shellcheck disable=SC2088  # a literal ~
+        case $e in
+            ''|/*) ;;
+            '~'|'~/'*) backup_exclude[i]=$HOME${e#'~'} ;;
+            *) echo "CLAUDE_BACKUP_EXCLUDE: $e is not an absolute path" >&2
+                exit 1 ;;
+        esac
+    done
+}
+
 # copy the snapshots and paused lists to directory $1, with their times
 copy_snapshots() {
     local f
@@ -773,6 +789,7 @@ backup() {
     [ -n "$dest" ] || { echo "usage: $0 backup <dir>" >&2; exit 2; }
     [ -d "$dest" ] || { echo "$dest is not a directory" >&2; exit 1; }
     need_state_in_home
+    check_exclude
     out=$dest/claude-backup-$(host_name)-$(date +%Y%m%dT%H%M%S).tar.zst.gpg
     [ ! -e "$out" ] || { echo "$out already exists" >&2; exit 1; }
     save

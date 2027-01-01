@@ -195,6 +195,19 @@ wrong_times() {
     [ ! -e "$tmp/x/.claude/projects/$(basename "$(dir_of "$private")")" ]
 }
 
+@test "backup: an excluded directory given with ~, or a relative one" {
+    project "$HOME/src/private" "$(sid 3)"
+    # shellcheck disable=SC2088
+    export CLAUDE_BACKUP_EXCLUDE='/elsewhere:~/src/private'
+    back_up
+    run -0 listing
+    hasnt "$(sid 3)"
+    rm "$file"
+    CLAUDE_BACKUP_EXCLUDE=src/private run -1 cts backup "$out"
+    has 'src/private is not an absolute path'
+    empty "$out"
+}
+
 @test "backup: a snapshot left empty still goes in" {
     printf 'foo\t%s\t%s\t\t\n' "$HOME/src/private" "$(sid 3)" > "$state/other.tsv"
     : > "$state/test.paused"
