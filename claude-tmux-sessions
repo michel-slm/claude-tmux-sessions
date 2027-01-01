@@ -72,7 +72,8 @@
 # file decrypts to what was put in it, before it is moved into place).
 # `verify` checks an existing one. The transcripts, memory
 # and plans of sessions in a CLAUDE_BACKUP_EXCLUDE directory, or under
-# one, are left out, and so is a plan no session can be found for (by
+# one, are left out, with their names and directories in the snapshots
+# and the manifest, and so is a plan no session can be found for (by
 # the session id its name starts with, or its path in a transcript).
 # `restore` decrypts one, copies in each file that is missing here or
 # older (a newer local transcript is kept), and lists the session and
@@ -522,55 +523,154 @@ list() {
 # the directory a project's sessions started in: the first "cwd" in its
 # transcripts whose folder name matches the project's, since a session
 # that changed directory records the new one too; failing that, the
-# first "cwd" at all
+# first "cwd" at all. Sessions in skip_ids don't count
 project_cwd() {
-    local key cwd first=
+    local key cwd first='' f files=()
     key=$(basename "$1")
+    for f in "$1"/*.jsonl; do
+        in_list "$(basename "$f" .jsonl)" ${skip_ids[@]+"${skip_ids[@]}"} ||
+            files+=("$f")
+    done
+    [ ${#files[@]} -gt 0 ] || return 1
     while read -r cwd; do
         [ -n "$first" ] || first=$cwd
         if [ "$(project_key "$cwd")" = "$key" ]; then
             echo "$cwd"
             return 0
         fi
-    done < <(cat "$1"/*.jsonl 2>/dev/null | grep -o '"cwd":"[^"]*"' |
+    done < <(cat "${files[@]}" 2>/dev/null | grep -o '"cwd":"[^"]*"' |
         sed 's/^"cwd":"//; s/"$//' | awk '!seen[$0]++')
     [ -n "$first" ] || return 1
     echo "$first"
 }
 
-# the project folders (names under ~/.claude/projects) that backup
-# leaves out: those of each CLAUDE_BACKUP_EXCLUDE directory and of the
-# directories under it. Folder names write "/" and "-" alike, so a
-# sibling named like a subdirectory (~/src/private-old for
-# ~/src/private) is left out too, erring on the side of leaving out.
-excluded_projects() {
-    local e k d
+# whether $1 is one of the other arguments
+in_list() {
+    local x=$1 y
+    shift
+    for y; do
+        [ "$x" != "$y" ] || return 0
+    done
+    return 1
+}
+
+# what backup leaves out: the folder names of the excluded directories,
+# the project folders found for them (names under ~/.claude/projects),
+# and the ids of sessions
+keys=()
+skip=()
+skip_ids=()
+
+# the folder names of each CLAUDE_BACKUP_EXCLUDE directory, as given and
+# with symlinks resolved
+excluded_keys() {
+    local e
     for e in ${backup_exclude[@]+"${backup_exclude[@]}"}; do
         [ -n "$e" ] || continue
-        k=$(project_key "$(readlink -m "$e")")
+        project_key "${e%/}"
+        project_key "$(readlink -m "$e")"
+    done | sort -u
+}
+
+# whether directory $1 is one of those with the folder names in the other
+# arguments, or under one. Folder names write "/" and "-" alike, so a
+# sibling named like a subdirectory (~/src/private-old for
+# ~/src/private) counts too, erring on the side of leaving out.
+excluded_dir() {
+    local given resolved k
+    given=$(project_key "$1")
+    resolved=$(project_key "$(readlink -m "$1")")
+    shift
+    for k; do
+        case $given in "$k"|"$k"-*) return 0 ;; esac
+        case $resolved in "$k"|"$k"-*) return 0 ;; esac
+    done
+    return 1
+}
+
+# fill skip with the project folders of the excluded directories, and
+# skip_ids with the sessions that belong to one but have their transcript
+# in another folder (as in a git worktree, filed under the main
+# checkout): those that started in it, or are saved or paused there, by
+# the snapshots in $1
+find_excluded() {
+    local k d f cwd id
+    skip=() skip_ids=()
+    mapfile -t keys < <(excluded_keys)
+    [ ${#keys[@]} -gt 0 ] || return 0
+    for k in "${keys[@]}"; do
         for d in "$HOME/.claude/projects/$k" "$HOME/.claude/projects/$k"-*; do
-            if [ -d "$d" ]; then basename "$d"; fi
+            if [ -d "$d" ]; then skip+=("$(basename "$d")"); fi
+        done
+    done
+    for f in "$HOME"/.claude/projects/*/*.jsonl; do
+        [ -e "$f" ] || continue
+        cwd=$(grep -m 1 -o '"cwd":"[^"]*"' "$f" | head -n 1 |
+            sed 's/^"cwd":"//; s/"$//' || true)
+        if [ -n "$cwd" ] && excluded_dir "$cwd" "${keys[@]}"; then
+            id=$(basename "$f" .jsonl)
+            skip_ids+=("$id")
+            in_list "$(basename "$(dirname "$f")")" ${skip[@]+"${skip[@]}"} ||
+                echo "leaving out session $id, started in $cwd" >&2
+        fi
+    done
+    for f in "$1"/*.tsv "$1"/*.paused; do
+        [ -e "$f" ] || continue
+        while IFS=$'\t' read -r _ cwd id _; do
+            if excluded_dir "$cwd" "${keys[@]}"; then skip_ids+=("$id"); fi
+        done < "$f"
+    done
+    # and the other way around: the sessions in the skipped folders
+    for d in ${skip[@]+"${skip[@]}"}; do
+        for f in "$HOME/.claude/projects/$d"/*.jsonl; do
+            [ ! -e "$f" ] || skip_ids+=("$(basename "$f" .jsonl)")
         done
     done
 }
 
+# copy the snapshots and paused lists to directory $1, with their times
+copy_snapshots() {
+    local f
+    for f in "$state_dir"/*.tsv "$state_dir"/*.paused; do
+        [ ! -e "$f" ] || cp -p "$f" "$1/"
+    done
+}
+
+# take the sessions in skip_ids out of the snapshots in $1, keeping the
+# files' times
+filter_snapshots() {
+    local f row name id
+    for f in "$1"/*.tsv "$1"/*.paused; do
+        [ -e "$f" ] || continue
+        while IFS= read -r row; do
+            IFS=$'\t' read -r name _ id _ <<<"$row"
+            if in_list "$id" ${skip_ids[@]+"${skip_ids[@]}"}; then
+                echo "leaving out session $name" >&2
+            else
+                printf '%s\n' "$row"
+            fi
+        done < "$f" > "$f.new"
+        touch -r "$f" "$f.new"
+        mv "$f.new" "$f"
+    done
+}
+
 # kind<TAB>label<TAB>directory for what a backup needs on the other
-# machine: each saved session's directory, each paused one's, then each
-# project's, except the folders named in the array skip
+# machine: the directory of each session in the snapshots in $1, of each
+# paused one there, then each project's, except the folders in skip
 backup_manifest() {
     local f d cwd
-    for f in "$state_dir"/*.tsv; do
+    for f in "$1"/*.tsv; do
         [ -e "$f" ] || continue
         cut -f1,2 "$f" | sed "s|^|session\t$(basename "$f" .tsv)/|"
     done
-    for f in "$state_dir"/*.paused; do
+    for f in "$1"/*.paused; do
         [ -e "$f" ] || continue
         cut -f1,2 "$f" | sed "s|^|paused\t$(basename "$f" .paused)/|"
     done
     for d in "$HOME"/.claude/projects/*/; do
         d=${d%/}
-        if printf '%s\n' ${skip[@]+"${skip[@]}"} |
-            grep -qxF -- "$(basename "$d")"; then
+        if in_list "$(basename "$d")" ${skip[@]+"${skip[@]}"}; then
             continue
         fi
         cwd=$(project_cwd "$d") || continue
@@ -581,8 +681,8 @@ backup_manifest() {
 # the plan files and folders under ~/.claude/plans (paths relative to
 # home) that backup takes: those of a session it takes, matched by the
 # session id the name starts with, or else by the path appearing in the
-# session's transcript. One that belongs to a session in the array skip,
-# or to no session found, stays out, and is reported
+# session's transcript. One that belongs to a session in skip_ids, or to
+# no session found, stays out, and is reported
 backup_plans() {
     local e name sid f in out files
     for e in "$HOME"/.claude/plans/*; do
@@ -600,8 +700,8 @@ backup_plans() {
         fi
         for f in "$@"; do
             [ -e "$f" ] || continue
-            if printf '%s\n' ${skip[@]+"${skip[@]}"} |
-                grep -qxF -- "$(basename "$(dirname "$f")")"; then
+            if in_list "$(basename "$f" .jsonl)" \
+                ${skip_ids[@]+"${skip_ids[@]}"}; then
                 out=1
             else
                 in=1
@@ -669,7 +769,7 @@ check_backup() {
 }
 
 backup() {
-    local dest=${1:-} p skip excludes=() plans out st hasher written
+    local dest=${1:-} p excludes=() plans out st hasher written snapshots
     [ -n "$dest" ] || { echo "usage: $0 backup <dir>" >&2; exit 2; }
     [ -d "$dest" ] || { echo "$dest is not a directory" >&2; exit 1; }
     need_state_in_home
@@ -677,15 +777,26 @@ backup() {
     [ ! -e "$out" ] || { echo "$out already exists" >&2; exit 1; }
     save
     make_workdir
-    # nothing saved yet on this machine: no snapshot directory
-    mkdir -p "$state_dir"
-    mkdir "$workdir/claude-backup"
-    mapfile -t skip < <(excluded_projects)
+    # the snapshots go in from a copy, at their path under home
+    snapshots=$workdir/home/${state_dir#"$HOME"/}
+    mkdir -p "$workdir/claude-backup" "$snapshots"
+    # Sessions keep being saved meanwhile, so everything goes by the copy
+    copy_snapshots "$snapshots"
+    find_excluded "$snapshots"
     for p in ${skip[@]+"${skip[@]}"}; do
-        excludes+=("--exclude=.claude/projects/$p")
         echo "leaving out $p"
     done
-    backup_manifest > "$workdir/claude-backup/manifest.tsv"
+    # by name, for one made after the search
+    for p in ${keys[@]+"${keys[@]}"}; do
+        excludes+=("--exclude=.claude/projects/$p"
+            "--exclude=.claude/projects/$p-*")
+    done
+    for p in ${skip_ids[@]+"${skip_ids[@]}"}; do
+        excludes+=("--exclude=.claude/projects/*/$p"
+            "--exclude=.claude/projects/*/$p.jsonl")
+    done
+    filter_snapshots "$snapshots"
+    backup_manifest "$snapshots" > "$workdir/claude-backup/manifest.tsv"
     mapfile -t plans < <(backup_plans)
 
     # The checksum is of what tar wrote, to compare with what the backup
@@ -699,7 +810,7 @@ backup() {
     # check_backup expects the manifest last
     tar -cf - -C "$HOME" ${excludes[@]+"${excludes[@]}"} \
             .claude/projects ${plans[@]+"${plans[@]}"} \
-            "${state_dir#"$HOME"/}" \
+            -C "$workdir/home" "${state_dir#"$HOME"/}" \
             -C "$workdir" claude-backup/manifest.tsv |
         tee "$workdir/stream" | zstd -q -T0 |
         gpg --symmetric --cipher-algo AES256 --no-symkey-cache \

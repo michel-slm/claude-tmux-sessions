@@ -126,7 +126,15 @@ by `:`. Sessions started in those directories or under them are left
 out, with their plans, and so is any directory whose name begins
 with one of them followed by `-` (`~/src/private-old` for
 `~/src/private`), since Claude Code's folder names don't tell `/` and
-`-` apart.
+`-` apart. A session in a git worktree there is left out as well, even
+if Claude Code files its transcript under the main checkout. The names
+and directories of all these are left out of the backup's snapshots and
+manifest too.
+
+What other sessions wrote about the excluded ones stays in. Transcripts
+that an earlier backup brought to the other machine stay there, but its
+snapshot is replaced by the backup's when that is newer, so `list` and
+`resume` there no longer have those sessions.
 
 To test a backup without touching your own files, restore it into a
 throwaway home and compare:

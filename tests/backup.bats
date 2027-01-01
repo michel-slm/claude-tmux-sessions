@@ -33,6 +33,11 @@ listing() {
     # shellcheck disable=SC2086
     gpg --quiet --decrypt $CLAUDE_BACKUP_GPG_OPTS "$file" | zstd -q -d | tar -tf -
 }
+# unpack $file into $1
+unpack() {
+    # shellcheck disable=SC2086
+    gpg --quiet --decrypt $CLAUDE_BACKUP_GPG_OPTS "$file" | zstd -q -d | tar -C "$1" -xf -
+}
 # as on another machine: keep what was there in $tmp/old
 new_machine() {
     mkdir -p "$tmp/old"
@@ -91,6 +96,116 @@ wrong_times() {
     hasnt 'src-private(/|-)'
     has "$(sid 1)"
     has "$(sid 6)"
+}
+
+@test "backup: leaves excluded sessions out of the snapshots and the manifest" {
+    local private=$HOME/src/private before
+    mkdir -p "$private/sub" "$HOME/src/privateer"
+    ln -s "$private" "$HOME/link"
+    # in the directory, under it, through a symlink, and one that moved on to
+    # another directory after it started there
+    project "$private" "$(sid 6)"
+    printf '%s\t%s\t%s\t\t\n' foo-embargo "$private" "$(sid 3)" \
+        bar-embargo "$private/sub" "$(sid 4)" baz-embargo "$HOME/link" "$(sid 5)" \
+        qux-embargo "$beta" "$(sid 6)" near "$HOME/src/privateer" "$(sid 7)" \
+        >> "$state/test.tsv"
+    printf 'old-embargo\t%s\t%s\t\t\t1\n' "$private" "$(sid 8)" >> "$state/test.paused"
+    cp "$state/test.tsv" "$state/test.tsv.new" # as an interrupted save leaves
+    before=$(cat "$state"/*)
+    export CLAUDE_BACKUP_EXCLUDE=$private
+    back_up
+    mkdir "$tmp/x"
+    unpack "$tmp/x"
+    run ! grep -rE 'embargo|/private\b' "$tmp/x"
+    run -0 cut -f1 "$tmp/x/.local/state/claude-tmux-sessions/test.tsv"
+    [ "$output" = $'alpha\nnear' ]
+    run -0 cut -f1 "$tmp/x/.local/state/claude-tmux-sessions/test.paused"
+    [ "$output" = beta ]
+    run -0 cut -f1,2 "$tmp/x/claude-backup/manifest.tsv"
+    has "^session.test/near$"
+    # this machine's own stay as they are
+    [ "$(cat "$state"/*)" = "$before" ]
+}
+
+@test "backup: excluded sessions with transcripts in another project" {
+    local d private=$HOME/src/private
+    # as in a git worktree: one saved there, one that only started there. The
+    # third just went there for a while
+    project "$HOME/src/main" "$(sid 3)" 'see ~/.claude/plans/secret-lake.md'
+    project "$HOME/src/main2" "$(sid 4)"
+    sed -i "s|$HOME/src/main2|$private/tree|" "$(dir_of "$HOME/src/main2")/$(sid 4).jsonl"
+    printf '{"cwd":"%s"}\n' "$private" >> "$(dir_of "$beta")/$(sid 2).jsonl"
+    mkdir -p "$(dir_of "$HOME/src/main")/$(sid 3)/subagents"
+    echo '{}' > "$(dir_of "$HOME/src/main")/$(sid 3)/subagents/agent-1.jsonl"
+    echo private > "$HOME/.claude/plans/secret-lake.md"
+    echo private > "$HOME/.claude/plans/$(sid 4)-plan.md"
+    printf 'tree-embargo\t%s\t%s\t\t\n' "$private/tree" "$(sid 3)" >> "$state/test.tsv"
+    export CLAUDE_BACKUP_EXCLUDE=$private
+    back_up
+    run -0 listing
+    for d in 1 2; do has "/$(sid $d)\.jsonl$"; done
+    for d in 3 4; do hasnt "$(sid $d)"; done
+    hasnt secret-lake
+    mkdir "$tmp/x"
+    unpack "$tmp/x"
+    run ! grep -E 'embargo|/private\b' "$tmp/x/claude-backup/manifest.tsv" \
+        "$tmp/x/.local/state/claude-tmux-sessions/test.tsv"
+}
+
+@test "backup: an excluded directory that became a symlink" {
+    project "$HOME/src/private" "$(sid 3)"
+    mkdir "$(dir_of "$HOME/src/private")/memory"
+    echo private > "$(dir_of "$HOME/src/private")/memory/MEMORY.md"
+    mkdir "$HOME/elsewhere"
+    ln -s "$HOME/elsewhere" "$HOME/src/private"
+    export CLAUDE_BACKUP_EXCLUDE=$HOME/src/private/
+    back_up
+    run -0 listing
+    hasnt 'src-private'
+}
+
+@test "backup: an excluded worktree that became a symlink" {
+    mkdir -p "$HOME/elsewhere" "$HOME/src/private"
+    ln -s "$HOME/elsewhere" "$HOME/src/private/tree"
+    project "$HOME/src/main" "$(sid 3)"
+    printf 'foo\t%s\t%s\t\t\n' "$HOME/src/private/tree" "$(sid 3)" >> "$state/test.tsv"
+    export CLAUDE_BACKUP_EXCLUDE=$HOME/src/private
+    back_up
+    run -0 listing
+    hasnt "$(sid 3)"
+}
+
+@test "backup: an excluded session that starts meanwhile" {
+    local private=$HOME/src/private
+    project "$HOME/src/main" "$(sid 5)"
+    printf 'foo-embargo\t%s\t%s\t\t\n' "$private" "$(sid 3)" > "$tmp/row"
+    # saved just before the snapshots are copied, and its transcript appears
+    # just before the transcripts are read
+    stand_in cp "[ ! -e $tmp/row ] || { cat $tmp/row >> $state/test.tsv; rm $tmp/row; }"
+    stand_in tar "if [ \"\$1\" = -cf ]; then
+        mkdir -p $(dir_of "$private")
+        echo '{}' > $(dir_of "$private")/$(sid 3).jsonl
+    fi"
+    export CLAUDE_BACKUP_EXCLUDE=$private
+    back_up
+    grep -q foo-embargo "$state/test.tsv"
+    mkdir "$tmp/x"
+    unpack "$tmp/x"
+    run ! grep -r embargo "$tmp/x"
+    [ ! -e "$tmp/x/.claude/projects/$(basename "$(dir_of "$private")")" ]
+}
+
+@test "backup: a snapshot left empty still goes in" {
+    printf 'foo\t%s\t%s\t\t\n' "$HOME/src/private" "$(sid 3)" > "$state/other.tsv"
+    : > "$state/test.paused"
+    export CLAUDE_BACKUP_EXCLUDE=$HOME/src/private
+    back_up
+    mkdir "$tmp/x"
+    unpack "$tmp/x"
+    for f in other.tsv test.paused; do
+        [ -e "$tmp/x/.local/state/claude-tmux-sessions/$f" ]
+        [ ! -s "$tmp/x/.local/state/claude-tmux-sessions/$f" ]
+    done
 }
 
 @test "backup: a plan shared with an excluded session stays out" {
@@ -302,6 +417,18 @@ wrong_times() {
     run -0 cts restore "$file"
     [ "$(cat "$a")" = newer ]
     grep -q hello "$b"
+}
+
+@test "restore: a newer local snapshot stays, an older one is replaced" {
+    touch -d 2026-01-02 "$state/test.tsv" "$state/test.paused"
+    back_up
+    echo newer > "$state/test.tsv"
+    echo older > "$state/test.paused"
+    touch -d 2026-01-03 "$state/test.tsv"
+    touch -d 2026-01-01 "$state/test.paused"
+    run -0 cts restore "$file"
+    [ "$(cat "$state/test.tsv")" = newer ]
+    [ "$(cut -f1 "$state/test.paused")" = beta ]
 }
 
 @test "restore: a file only this machine has stays" {
